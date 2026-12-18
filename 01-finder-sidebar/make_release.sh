@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 TEAM=2Y5H5X7UQS
-IDENTITY=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -1 | sed 's/.*"\(.*\)"/\1/')
+IDENTITY=$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -1 | sed 's/.*"\(.*\)"/\1/' || true)
 [ -n "$IDENTITY" ] || { echo "错误：未找到 Developer ID Application 证书（先在 Xcode 里创建）"; exit 1; }
 echo "签名身份：$IDENTITY"
 RUNTIME_SRC="${RUNTIME_SRC:?需要 RUNTIME_SRC=<含 pyrt/ helpers/ ffmpeg 的目录>}"
@@ -20,7 +20,6 @@ ARCH="${ARCH:-arm64}"   # arm64 | x86_64
 APP_VERSION="1.1.1"
 BUILD_VERSION="20260824.1"
 NOTARY_SCRATCH=""
-HELPER_BUILD=""
 BG_BUILD=""
 RW=""
 VOLNAME=""
@@ -36,9 +35,6 @@ cleanup_release_scratch() {
   fi
   if [ -n "$NOTARY_SCRATCH" ]; then
     rm -rf "$NOTARY_SCRATCH"
-  fi
-  if [ -n "$HELPER_BUILD" ]; then
-    rm -rf "$HELPER_BUILD"
   fi
   if [ -n "$BG_BUILD" ]; then
     rm -rf "$BG_BUILD"
@@ -100,18 +96,23 @@ staple_with_retry() {
   exit 68
 }
 case "$ARCH" in
-  arm64)  PY_DIR="pyrt/python";     FF_DIR="$RUNTIME_SRC";       DMG_SUFFIX="AppleSilicon" ;;
-  x86_64) PY_DIR="pyrt-x64/python"; FF_DIR="$RUNTIME_SRC/intel"; DMG_SUFFIX="Intel" ;;
+  arm64)  DMG_SUFFIX="AppleSilicon" ;;
+  x86_64) DMG_SUFFIX="Intel" ;;
   *) echo "未知架构 $ARCH"; exit 1 ;;
 esac
 
 EXTRA_BUILD=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=")
 BUILD_PRODUCT="Folderis.app"
 
+# dist is replaced below. A runtime stored there must be copied elsewhere first.
+RUNTIME_SRC=$(cd "$RUNTIME_SRC" && pwd -P)
+case "$RUNTIME_SRC/" in
+  "$(pwd -P)/dist/"*) echo "RUNTIME_SRC must be outside dist/" >&2; exit 1 ;;
+esac
 echo "== 1/8 构建 =="
 xcodebuild -project FinderSidebar.xcodeproj -scheme FinderSidebarHost -configuration Release \
   -derivedDataPath .xcbuild -allowProvisioningUpdates \
-  ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+  ARCHS="$ARCH" ONLY_ACTIVE_ARCH=NO \
   DEVELOPMENT_TEAM=$TEAM CODE_SIGN_STYLE=Automatic "${EXTRA_BUILD[@]}" build 2>&1 | grep -E "error|BUILD"
 
 APP=dist/Folderis.app
@@ -127,73 +128,9 @@ plutil -replace CFBundleVersion -string "$BUILD_VERSION" "$APP/Contents/Info.pli
 
 echo "== 2/8 内嵌运行时 =="
 RT="$APP/Contents/Resources/runtime"
-mkdir -p "$RT/bin" "$RT/skills"
-cp -R "$RUNTIME_SRC/$PY_DIR" "$RT/python"
-[ -d "$RT/python/lib/python3.12/site-packages/xlrd" ] || {
-  echo "错误：发布运行时缺少 xlrd，旧式 XLS 转换将不可用"
-  exit 1
-}
-# 签名和公证只能证明文件未被篡改，不能证明 Python 标准库完整。
-# 必须实际启动嵌入式运行时，阻止缺失 encodings 等源文件的坏包进入签名流程。
-"$RT/python/bin/python3" -c \
-  'import encodings, openpyxl, pyzipper, xlrd, PIL; print("Folderis Python runtime OK")' || {
-  echo "错误：发布运行时无法启动或 Excel/图片依赖不完整"
-  exit 1
-}
-
-# 原生 helper 属于技能协议的一部分。发布时从当前源码重建，避免
-# scratch 目录里的旧二进制静默忽略新增参数，也避免客户机依赖 Xcode。
-HELPER_BUILD=$(mktemp -d)
-xcrun swiftc -O -target arm64-apple-macosx13.0 skills/pdfrender.swift \
-  -o "$HELPER_BUILD/pdfrender-arm64"
-xcrun swiftc -O -target x86_64-apple-macosx13.0 skills/pdfrender.swift \
-  -o "$HELPER_BUILD/pdfrender-x86_64"
-lipo -create "$HELPER_BUILD/pdfrender-arm64" "$HELPER_BUILD/pdfrender-x86_64" \
-  -output "$RUNTIME_SRC/helpers-universal/pdfrender"
-xcrun swiftc -O -target arm64-apple-macosx13.0 skills/transcribe.swift \
-  -o "$HELPER_BUILD/transcribe-arm64" \
-  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist \
-  -Xlinker skills/transcribe-Info.plist
-xcrun swiftc -O -target x86_64-apple-macosx13.0 skills/transcribe.swift \
-  -o "$HELPER_BUILD/transcribe-x86_64" \
-  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist \
-  -Xlinker skills/transcribe-Info.plist
-lipo -create "$HELPER_BUILD/transcribe-arm64" "$HELPER_BUILD/transcribe-x86_64" \
-  -output "$RUNTIME_SRC/helpers-universal/transcribe"
-# qr 的输出协议（JSON-per-code）与 skills.py 强耦合，旧二进制会让多行
-# payload 退回截断行为，必须随 skills.py 一起重建。
-xcrun swiftc -O -target arm64-apple-macosx13.0 skills/qr.swift \
-  -o "$HELPER_BUILD/qr-arm64"
-xcrun swiftc -O -target x86_64-apple-macosx13.0 skills/qr.swift \
-  -o "$HELPER_BUILD/qr-x86_64"
-lipo -create "$HELPER_BUILD/qr-arm64" "$HELPER_BUILD/qr-x86_64" \
-  -output "$RUNTIME_SRC/helpers-universal/qr"
-rm -rf "$HELPER_BUILD"
-HELPER_BUILD=""
-
-cp "$RUNTIME_SRC/helpers-universal/"* "$FF_DIR/ffmpeg" "$FF_DIR/ffprobe" "$RT/bin/"
-PNGQUANT="$RUNTIME_SRC/pngquant"
-if [ ! -f "$PNGQUANT" ]; then
-  PNGQUANT="$HOME/Library/Application Support/FinderSidebar/bin/pngquant"
-fi
-[ -f "$PNGQUANT" ] || { echo "错误：发布运行时缺少 pngquant"; exit 1; }
-cp "$PNGQUANT" "$RT/bin/"
-chmod +x "$RT/bin/"*
-cp skills/skills.py skills/catalog.txt skills/*.swift skills/*.plist "$RT/skills/"
-# python-build-standalone may leave optional developer-tool symlinks whose
-# targets were stripped from the compact runtime. They are unused by Folderis,
-# but a broken symlink makes `codesign --verify --strict` fail.
-while IFS= read -r -d '' runtime_link; do
-  [ -e "$runtime_link" ] || rm "$runtime_link"
-done < <(find "$RT/python" -type l -print0)
-# Skills update independently from the 180MB Python/binary runtime. The app
-# checks this content marker synchronously before loading its static catalog.
-(
-  for skill_file in "$RT/skills/"*; do
-    printf '%s\0' "$(basename "$skill_file")"
-    cat "$skill_file"
-  done
-) | shasum -a 256 | awk '{print $1}' > "$RT/SKILLS_VERSION"
+lipo "$APP/Contents/MacOS/Folderis" -verify_arch "$ARCH"
+RUNTIME_SRC="$RUNTIME_SRC" ARCH="$ARCH" ./stage_runtime.sh "$RT"
+plutil -insert FolderisRequiresRuntime -bool YES "$APP/Contents/Info.plist"
 # 手册随 App 走（菜单栏可打开），DMG 根目录保持 App+Applications 极简布局
 cp 使用手册.md "User Guide.md" "$APP/Contents/Resources/"
 cp branding/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
@@ -204,7 +141,6 @@ if [ -d "$APP/Contents/PlugIns/FinderSidebarExt.appex" ]; then
   mkdir -p "$APP/Contents/PlugIns/FinderSidebarExt.appex/Contents/Resources"
   cp branding/OrbLogo.png "$APP/Contents/PlugIns/FinderSidebarExt.appex/Contents/Resources/ToolbarIcon.png"
 fi
-date +%Y%m%d%H%M%S > "$RT/VERSION"
 
 echo "== 3/8 签名（全部 Mach-O，加固运行时）=="
 # 内层：python 的动态库与可执行文件、组件二进制

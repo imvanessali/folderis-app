@@ -124,12 +124,26 @@ public partial class App : Application
         if (!settings.OnboardingDone)
         {
             LogStartup("Showing onboarding window");
-            new OnboardingWindow(settings).ShowDialog();
+            // This is the only WPF window until the tray panel is ready.
+            if (new OnboardingWindow(settings).ShowDialog() != true)
+            {
+                LogStartup("Onboarding cancelled");
+                Shutdown();
+                return;
+            }
             LogStartup("Onboarding window closed");
+        }
+
+        if (!SkillRunner.RuntimeReady)
+        {
+            LogStartup("Runtime integrity check failed");
+            System.Windows.MessageBox.Show(SkillRunner.RuntimeError, ProductInfo.Name,
+                MessageBoxButton.OK, MessageBoxImage.Warning);
         }
 
         var panel = new MainPanel();
         MainWindow = panel;
+        ShutdownMode = ShutdownMode.OnMainWindowClose;
         // 面板由 PanelDocker 控制显隐与位置，不主动 Show。
 
         SetupTray(panel);

@@ -1,7 +1,7 @@
 using System;
 using System.IO;
 using System.IO.Compression;
-using System.Linq;
+using System.Threading;
 using System.Reflection;
 using System.Runtime.InteropServices;
 
@@ -32,7 +32,8 @@ static class Setup
         string installDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Programs", appName);
-        string stagingDir = installDir + $".installing-{Environment.ProcessId}";
+        string stagingDir = installDir + $".installing-{Guid.NewGuid():N}";
+        string backup = installDir + $".previous-{Guid.NewGuid():N}";
 
         Log($"Starting {appName} setup. Version={Assembly.GetExecutingAssembly().GetName().Version}; " +
             $"OS={Environment.OSVersion}; x64={Environment.Is64BitOperatingSystem}; target={installDir}");
@@ -45,8 +46,13 @@ static class Setup
 
         try
         {
-            if (Directory.Exists(stagingDir))
-                Directory.Delete(stagingDir, recursive: true);
+            if (!OperatingSystem.IsWindowsVersionAtLeast(10) || !Environment.Is64BitOperatingSystem)
+                throw new PlatformNotSupportedException("Folderis requires Windows 10/11 x64.");
+            if (Mutex.TryOpenExisting("Folderis.Sider.Full.Single", out var running))
+            {
+                running.Dispose();
+                throw new InvalidOperationException("请先从系统托盘退出 Folderis。 / Quit Folderis from the system tray first.");
+            }
             Directory.CreateDirectory(stagingDir);
 
             using var res = Assembly.GetExecutingAssembly()
@@ -56,36 +62,28 @@ static class Setup
             using (var zip = new ZipArchive(res, ZipArchiveMode.Read))
                 zip.ExtractToDirectory(stagingDir);
 
-            string expectedExe = Path.Combine(stagingDir, "Folderis.exe");
-            string stagedExe = File.Exists(expectedExe)
-                ? expectedExe
-                : Directory.GetFiles(stagingDir, "*.exe", SearchOption.TopDirectoryOnly)
-                    .OrderByDescending(f => new FileInfo(f).Length)
-                    .FirstOrDefault()
-                    ?? throw new InvalidDataException("安装内容中找不到 Folderis.exe / Folderis.exe is missing");
-            Log($"Payload verified. App={stagedExe}; bytes={new FileInfo(stagedExe).Length}");
-
-            foreach (var name in new[] { "Folderis", "ExplorerSidebar" })
+            foreach (string file in new[] { "Folderis.exe", "Folderis.dll", "coreclr.dll",
+                         @"runtime\python\python.exe", @"runtime\skills\skills.py", @"runtime\SKILLS_VERSION" })
             {
-                foreach (var p in System.Diagnostics.Process.GetProcessesByName(name))
-                {
-                    try
-                    {
-                        Log($"Stopping existing process {p.ProcessName} pid={p.Id}");
-                        p.Kill();
-                        p.WaitForExit(5000);
-                    }
-                    catch (Exception ex) { Log($"Could not stop pid={p.Id}: {ex.Message}"); }
-                    finally { p.Dispose(); }
-                }
+                if (!File.Exists(Path.Combine(stagingDir, file)))
+                    throw new InvalidDataException("安装包缺少文件 / Missing payload file: " + file);
+            }
+            if (Directory.Exists(installDir))
+            {
+                if (!File.Exists(Path.Combine(installDir, "Folderis.exe")))
+                    throw new IOException("安装目录已被占用 / Installation directory is occupied: " + installDir);
+                Directory.Move(installDir, backup);
+                Log($"Previous installation retained at {backup}");
+            }
+            try { Directory.Move(stagingDir, installDir); }
+            catch
+            {
+                if (Directory.Exists(backup) && !Directory.Exists(installDir))
+                    Directory.Move(backup, installDir);
+                throw;
             }
 
-            if (Directory.Exists(installDir))
-                Directory.Delete(installDir, recursive: true);
-            Directory.Move(stagingDir, installDir);
-            Log("Staging directory promoted to the final install directory");
-
-            var exe = Path.Combine(installDir, Path.GetFileName(stagedExe));
+            var exe = Path.Combine(installDir, "Folderis.exe");
             if (!File.Exists(exe))
                 throw new FileNotFoundException("安装完成后找不到主程序 / Installed app is missing", exe);
             var exeDir = Path.GetDirectoryName(exe)!;
@@ -97,8 +95,6 @@ static class Setup
                 "Programs", appName + ".lnk");
             MakeShortcut(desktop, exe, exeDir);
             MakeShortcut(startMenu, exe, exeDir);
-
-            PurgeStaleSupportRuntime(exeDir);
 
             Log($"Launching {exe}");
             using var launched = System.Diagnostics.Process.Start(
@@ -119,6 +115,7 @@ static class Setup
         }
         catch (Exception ex)
         {
+            Environment.ExitCode = 1;
             Log("FAILED: " + ex);
             MessageBoxW(0,
                 "安装失败 / Install failed:\n\n" + ex.Message +
@@ -133,51 +130,6 @@ static class Setup
                     Directory.Delete(stagingDir, recursive: true);
             }
             catch (Exception ex) { Log("Could not clean staging directory: " + ex.Message); }
-        }
-    }
-
-    /// <summary>
-    /// SkillRunner.ActiveRuntimeRoot prefers the runtime bundled next to the exe
-    /// (fresh on every install) and only falls back to the persistent support
-    /// directory (%LOCALAPPDATA%\Sider) when no bundled runtime is present. A
-    /// stale skills.py left over in the support directory from an old
-    /// download-based install (or ad-hoc test tooling that hardcodes that path
-    /// instead of resolving it the way the app does) is therefore invisible to
-    /// the running app — but it is a real trap for anything else that reads
-    /// that path directly. Once we know this build ships its own runtime, wipe
-    /// the leftover copy so there is only ever one place to look. Settings,
-    /// the API key, conversation history, and logs live in the same directory
-    /// but are never touched here.
-    /// </summary>
-    static void PurgeStaleSupportRuntime(string exeDir)
-    {
-        try
-        {
-            var bundledRuntime = Path.Combine(exeDir, "runtime");
-            bool hasBundledRuntime =
-                File.Exists(Path.Combine(bundledRuntime, "python", "python.exe")) &&
-                File.Exists(Path.Combine(bundledRuntime, "skills", "skills.py"));
-            if (!hasBundledRuntime)
-            {
-                Log("No bundled runtime in this build; leaving %LOCALAPPDATA%\\Sider runtime files as the active fallback.");
-                return;
-            }
-
-            var supportDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Sider");
-            foreach (var name in new[] { "skills", "bin", "python" })
-            {
-                var stale = Path.Combine(supportDir, name);
-                if (!Directory.Exists(stale)) continue;
-                Directory.Delete(stale, recursive: true);
-                Log($"Removed stale support-directory runtime folder: {stale}");
-            }
-        }
-        catch (Exception ex)
-        {
-            // Never fail the install over this — the app still works from the
-            // bundled runtime either way.
-            Log("Could not purge stale support runtime (non-fatal): " + ex.Message);
         }
     }
 

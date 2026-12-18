@@ -6,6 +6,9 @@ ShowInstDetails nevershow
 ShowUninstDetails nevershow
 
 !include "MUI2.nsh"
+!include "WinVer.nsh"
+!include "x64.nsh"
+ManifestSupportedOS all
 
 !ifndef APP_NAME
   !error "APP_NAME is required"
@@ -67,6 +70,12 @@ VIAddVersionKey /LANG=1033 "ProductVersion" "${APP_VERSION}"
 !insertmacro MUI_LANGUAGE "English"
 
 Function .onInit
+  ${IfNot} ${AtLeastWin10}
+  ${OrIfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP|MB_OK "Folderis requires Windows 10/11 x64." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
   ; /S 静默安装必须零 UI：跳过语言选择框。
   ; 静默模式下 MUI 的欢迎/目录/进度/完成页本身就不显示。
   IfSilent skip_langdll
@@ -74,37 +83,41 @@ Function .onInit
   skip_langdll:
 FunctionEnd
 
+!macro RequireAppClosed
+  System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "Folderis.Sider.Full.Single") p.r0'
+  ${If} $0 P<> 0
+    System::Call 'kernel32::CloseHandle(p r0)'
+    MessageBox MB_ICONSTOP|MB_OK "请先从系统托盘退出 Folderis。 / Quit Folderis from the system tray first." /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+!macroend
+
 Section "Install" SEC_MAIN
   SectionIn RO
   SetShellVarContext current
-
-  DetailPrint "Stopping an older ${APP_NAME} process if present..."
-  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}"'
-  Sleep 300
-
-  SetDetailsPrint textonly
-  DetailPrint "正在清理旧版 Folderis 组件，请稍候..."
-  SetDetailsPrint none
-  RMDir /r "$LOCALAPPDATA\Sider\python"
-  RMDir /r "$LOCALAPPDATA\Sider\skills"
-  Delete "$LOCALAPPDATA\Sider\skills.py"
-  Delete "$LOCALAPPDATA\Sider\catalog.txt"
-  Delete "$LOCALAPPDATA\Sider\RUNTIME_VERSION"
-  Delete "$LOCALAPPDATA\Sider\SKILLS_VERSION"
+  !insertmacro RequireAppClosed
 
   SetDetailsPrint textonly
   DetailPrint "正在安装 ${APP_NAME}，请稍候..."
   SetDetailsPrint none
-  RMDir /r "$INSTDIR"
+  ClearErrors
   SetOutPath "$INSTDIR"
   SetOverwrite on
   File /r "${PAYLOAD_DIR}\*"
   SetDetailsPrint textonly
   DetailPrint "正在完成安装..."
 
-  IfFileExists "$INSTDIR\${APP_EXE}" payload_ok
+  IfErrors payload_error
+  IfFileExists "$INSTDIR\${APP_EXE}" 0 payload_error
+  IfFileExists "$INSTDIR\coreclr.dll" 0 payload_error
+  IfFileExists "$INSTDIR\runtime\python\python.exe" 0 payload_error
+  IfFileExists "$INSTDIR\runtime\skills\skills.py" 0 payload_error
+  IfFileExists "$INSTDIR\runtime\SKILLS_VERSION" payload_ok
+  payload_error:
+    SetErrorLevel 1
     ; /SD IDOK：静默安装时不弹窗（否则会卡住无人值守的自动更新），直接失败退出
-    MessageBox MB_ICONSTOP|MB_OK "Folderis.exe is missing from the installer payload." /SD IDOK
+    MessageBox MB_ICONSTOP|MB_OK "Incomplete installation. Check free space and write access, then retry." /SD IDOK
     Abort
   payload_ok:
 
@@ -135,13 +148,14 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
-  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}"'
-  Sleep 300
+  !insertmacro RequireAppClosed
   Delete "$DESKTOP\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\Folderis\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\Folderis\Uninstall ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\Folderis"
   DeleteRegKey HKCU "Software\Folderis\${APP_ID}"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_ID}"
-  RMDir /r "$INSTDIR"
+  !include "${UNINSTALL_FILES}"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
 SectionEnd

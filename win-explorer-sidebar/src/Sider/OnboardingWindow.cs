@@ -27,7 +27,7 @@ public sealed class OnboardingWindow : Window
 
         Title = L10n.T($"欢迎使用 {ProductInfo.Name}", $"Welcome to {ProductInfo.Name}");
         Width = 560;
-        Height = 570;
+        Height = Math.Min(570, SystemParameters.WorkArea.Height);
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         ResizeMode = ResizeMode.NoResize;
         Background = new SolidColorBrush(Color.FromRgb(250, 250, 250));
@@ -37,7 +37,11 @@ public sealed class OnboardingWindow : Window
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         _content.Margin = new Thickness(34, 28, 34, 20);
-        root.Children.Add(_content);
+        root.Children.Add(new ScrollViewer
+        {
+            Content = _content,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        });
 
         var footer = new Grid { Margin = new Thickness(24, 12, 24, 18) };
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -158,7 +162,7 @@ public sealed class OnboardingWindow : Window
             L10n.T("复用你的 Cursor 订阅，无需额外付费", "Reuse your Cursor subscription at no additional cost")));
         panel.Children.Add(BackendRow("BuiltinApi", true,
             L10n.T("使用 API Key（目前只支持 DeepSeek）", "Use API Key (DeepSeek only for now)"),
-            L10n.T("在下一步配置 Deepseek API key", "Configure the DeepSeek API key in the next step")));
+            L10n.T("可先用内置技能，稍后再配置 Key", "Start with local skills and add a key later")));
         return panel;
     }
 
@@ -218,7 +222,13 @@ public sealed class OnboardingWindow : Window
         };
         linkBlock.Inlines.Add(link);
         panel.Children.Add(linkBlock);
+        // The user may go back and revisit this page. A PasswordBox cannot
+        // be added to two different logical parents.
+        if (_keyBox.Parent is Panel previous) previous.Children.Remove(_keyBox);
         panel.Children.Add(_keyBox);
+        panel.Children.Add(Text(L10n.T(
+            "只用内置技能可留空，使用 AI 时再到设置中填写。",
+            "Leave blank for local skills. Add a key in Settings when you need AI."), 13));
         panel.Children.Add(Text(L10n.T(
             "API Key 使用 Windows DPAPI 加密保存在当前电脑，不会明文写入磁盘。",
             "The API key is encrypted with Windows DPAPI and never stored in plain text."), 12));
@@ -272,6 +282,5 @@ public sealed class OnboardingWindow : Window
         _settings.OnboardingDone = true;
         _settings.Save();
         DialogResult = true;
-        Close();
     }
 }

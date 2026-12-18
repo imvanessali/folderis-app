@@ -14,123 +14,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let toggleNotificationName = NSNotification.Name("com.local.findersidebar.togglePanel")
 
-    nonisolated private static func marker(_ name: String, in root: URL) throws -> String {
-        try String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    /// Copies a runtime directory to staging, then swaps it into place. If the
-    /// swap fails, the previous working directory is restored.
-    nonisolated private static func replaceRuntimeDirectory(
-        _ name: String, bundled: URL, support: URL
-    ) throws {
-        let fm = FileManager.default
-        let source = bundled.appendingPathComponent(name, isDirectory: true)
-        guard fm.fileExists(atPath: source.path) else {
-            throw CocoaError(.fileNoSuchFile)
-        }
-
-        let token = UUID().uuidString
-        let staging = support.appendingPathComponent(".\(name).installing-\(token)", isDirectory: true)
-        let backup = support.appendingPathComponent(".\(name).backup-\(token)", isDirectory: true)
-        let destination = support.appendingPathComponent(name, isDirectory: true)
-        try? fm.removeItem(at: staging)
-        try? fm.removeItem(at: backup)
-        try fm.copyItem(at: source, to: staging)
-
-        var movedPrevious = false
-        do {
-            if fm.fileExists(atPath: destination.path) {
-                try fm.moveItem(at: destination, to: backup)
-                movedPrevious = true
-            }
-            try fm.moveItem(at: staging, to: destination)
-            if movedPrevious { try? fm.removeItem(at: backup) }
-        } catch {
-            try? fm.removeItem(at: staging)
-            if movedPrevious && !fm.fileExists(atPath: destination.path) {
-                try? fm.moveItem(at: backup, to: destination)
-            }
-            throw error
-        }
-    }
-
-    /// Skills are small and feed a process-wide static catalog, so update them
-    /// synchronously before the chat model is created. This prevents an updated
-    /// app from loading stale scripts or catalog text for the whole session.
-    nonisolated private static func installBundledSkillsIfNeeded() {
-        guard let bundled = Bundle.main.resourceURL?.appendingPathComponent("runtime"),
-              FileManager.default.fileExists(atPath: bundled.path) else {
-            NSLog("skills-install: no bundled runtime")
-            return
-        }
-        let support = ChatViewModel.supportRoot
-        do {
-            try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-            let bundledVersion = try Self.marker("SKILLS_VERSION", in: bundled)
-            let markerURL = support.appendingPathComponent("SKILLS_VERSION")
-            let installedVersion = (try? Self.marker("SKILLS_VERSION", in: support)) ?? ""
-            let bundledScript = bundled.appendingPathComponent("skills/skills.py")
-            let bundledCatalog = bundled.appendingPathComponent("skills/catalog.txt")
-            let installedScript = support.appendingPathComponent("skills/skills.py")
-            let installedCatalog = support.appendingPathComponent("skills/catalog.txt")
-            guard bundledVersion != installedVersion ||
-                    !FileManager.default.contentsEqual(
-                        atPath: bundledScript.path, andPath: installedScript.path) ||
-                    !FileManager.default.contentsEqual(
-                        atPath: bundledCatalog.path, andPath: installedCatalog.path) else {
-                NSLog("skills-install: up to date (%@)", installedVersion)
-                return
-            }
-            try Self.replaceRuntimeDirectory("skills", bundled: bundled, support: support)
-            try bundledVersion.write(to: markerURL, atomically: true, encoding: .utf8)
-            NSLog("skills-install: installed %@ (was: %@)", bundledVersion, installedVersion)
-        } catch {
-            NSLog("skills-install: failed: %@", String(describing: error))
-        }
-    }
-
-    /// The large Python and binary runtime updates in the background. Skills
-    /// use their own content marker and are never overwritten by this path.
-    nonisolated private static func installBundledRuntimeIfNeeded() {
-        guard let bundled = Bundle.main.resourceURL?.appendingPathComponent("runtime"),
-              FileManager.default.fileExists(atPath: bundled.path) else {
-            NSLog("runtime-install: no bundled runtime")
-            return
-        }
-        let support = ChatViewModel.supportRoot
-        do {
-            try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-            let bundledVersion = try Self.marker("VERSION", in: bundled)
-            let markerURL = support.appendingPathComponent("RUNTIME_VERSION")
-            let installedVersion = (try? Self.marker("RUNTIME_VERSION", in: support)) ?? ""
-            let installedPython = support.appendingPathComponent("python/bin/python3")
-            guard bundledVersion != installedVersion ||
-                    !FileManager.default.fileExists(atPath: installedPython.path) else {
-                NSLog("runtime-install: up to date (%@)", installedVersion)
-                return
-            }
-            for item in ["python", "bin"] {
-                try Self.replaceRuntimeDirectory(item, bundled: bundled, support: support)
-            }
-            try bundledVersion.write(to: markerURL, atomically: true, encoding: .utf8)
-            NSLog("runtime-install: installed %@ (was: %@)", bundledVersion, installedVersion)
-        } catch {
-            NSLog("runtime-install: failed: %@", String(describing: error))
-        }
-    }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard acquireSingleInstanceLock() else {
             NSApp.terminate(nil)
             return
         }
-        // The catalog is loaded once, so skills must be current before chat is created.
-        Self.installBundledSkillsIfNeeded()
-        // 首启运行时安装含 ~180MB 拷贝，放后台避免卡住界面。
-        DispatchQueue.global(qos: .utility).async {
-            Self.installBundledRuntimeIfNeeded()
-        }
+        // Execute in place. The signed bundle is complete before the first
+        // request, and upgrading never replaces files in Application Support.
+        NSLog("Folderis skills runtime: %@", ChatViewModel.runtimeRoot.path)
         // Menu-bar-only presence; the real UI lives in the floating panel docked to Finder.
         NSApp.setActivationPolicy(.accessory)
 

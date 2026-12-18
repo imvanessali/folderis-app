@@ -27,6 +27,11 @@ if [ -f "$STAMP" ] && [ -f "$RUNTIME/python/python.exe" ] && \
   exit 0
 fi
 
+if [ "${FOLDERIS_OFFLINE:-0}" = 1 ]; then
+  echo "Offline build: missing prepared Windows runtime under $CACHE" >&2
+  exit 1
+fi
+
 TMP="$CACHE/build.tmp"
 rm -rf "$TMP"
 mkdir -p "$TMP/runtime/python/Lib/site-packages" "$TMP/runtime/skills"

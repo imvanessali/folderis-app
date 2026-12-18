@@ -3,6 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 DOTNET="${DOTNET:-$HOME/.dotnet/dotnet}"
+if [ ! -x "$DOTNET" ]; then
+  DOTNET=$(command -v dotnet || true)
+fi
 [ -x "$DOTNET" ] || { echo "Missing .NET SDK: $DOTNET"; exit 1; }
 MAKENSIS="${MAKENSIS:-$(command -v makensis || true)}"
 INSTALLER_MODE="${INSTALLER_MODE:-auto}"
@@ -23,6 +26,7 @@ APP_VERSION="${FOLDERIS_APP_VERSION:-$DEFAULT_APP_VERSION}"
 BUILD_VERSION="${FOLDERIS_BUILD_VERSION:-$DEFAULT_BUILD_VERSION}"
 [[ "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || {
   echo "FOLDERIS_APP_VERSION must look like 1.2 / 1.2.3 / 1.2.3.4: $APP_VERSION" >&2; exit 1; }
+[[ "$BUILD_VERSION" =~ ^[0-9]{8}\.[1-9][0-9]*$ ]] || { echo "Invalid build version" >&2; exit 1; }
 # VIProductVersion 必须是四段，补齐 .0
 APP_VERSION_FULL="$APP_VERSION"
 while [ "$(echo "$APP_VERSION_FULL" | tr -cd '.' | wc -c | tr -d ' ')" -lt 3 ]; do
@@ -40,6 +44,10 @@ SIGN_PFX="${FOLDERIS_SIGN_PFX:-}"
 SIGN_PASSWORD="${FOLDERIS_SIGN_PASSWORD:-}"
 SIGN_TIMESTAMP_URL="${FOLDERIS_SIGN_TIMESTAMP_URL:-http://timestamp.digicert.com}"
 SIGN_REQUIRE="${FOLDERIS_SIGN_REQUIRE:-0}"
+if [ "${FOLDERIS_OFFLINE:-0}" = 1 ] && [ -n "$SIGN_PFX" ]; then
+  echo "Offline builds cannot use network timestamp signing. Unset FOLDERIS_SIGN_PFX." >&2
+  exit 1
+fi
 if [ -n "$SIGN_PFX" ]; then
   [ -f "$SIGN_PFX" ] || { echo "FOLDERIS_SIGN_PFX not found: $SIGN_PFX" >&2; exit 1; }
   command -v osslsigncode >/dev/null || { echo "Missing osslsigncode: brew install osslsigncode" >&2; exit 1; }
@@ -66,24 +74,38 @@ RID="win-x64"
 RUNTIME="runtime-cache/$RID/runtime"
 SETUP_PROJECT="src/Setup/Setup.csproj"
 SETUP_PAYLOAD="src/Setup/payload.zip"
+export DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE=1
+publish_dotnet() {
+  if [ "${FOLDERIS_OFFLINE:-0}" = 1 ]; then
+    mkdir -p "$DIST/empty-source"
+    "$DOTNET" publish "$@" --source "$PWD/$DIST/empty-source" -p:NuGetAudit=false
+  else
+    "$DOTNET" publish "$@"
+  fi
+}
 
 rm -rf "$DIST/full-$RID"
 mkdir -p "$DIST"
-rm -f \
-  "$DIST"/Folderis-Setup*.exe \
-  "$DIST/Folderis-Windows-x64.zip" \
-  "$DIST/Folderis-Windows-x64-fresh.zip" \
-  "$DIST/归档.zip"
+if [ -e "$SETUP_PAYLOAD" ]; then
+  echo "Refusing to overwrite existing $SETUP_PAYLOAD" >&2
+  exit 1
+fi
 trap 'rm -f "$SETUP_PAYLOAD"' EXIT
 
 publish_app() {
   local output="$1"
   shift
-  "$DOTNET" publish "$PROJECT" -c Release -r "$RID" --self-contained true \
+  publish_dotnet "$PROJECT" -c Release -r "$RID" --self-contained true \
     -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false \
     -p:Version="$APP_VERSION" -p:FolderisBuild="$BUILD_VERSION" \
     -o "$output" "$@"
   cp -R "$RUNTIME" "$output/runtime"
+  # PyMuPDF and ZXing load MSVCP140 outside WinRT. Put the wheel's
+  # redistributable beside python.exe in the new payload, not in the cache.
+  local py="$output/runtime/python"
+  if [ ! -e "$py/msvcp140.dll" ] && [ -f "$py/Lib/site-packages/winrt/msvcp140.dll" ]; then
+    cp "$py/Lib/site-packages/winrt/msvcp140.dll" "$py/msvcp140.dll"
+  fi
 }
 
 build_setup() {
@@ -100,6 +122,7 @@ build_setup() {
     "-DAPP_NAME=$app_name" \
     "-DAPP_EXE=$app_exe" \
     "-DAPP_ID=$app_id" \
+    "-DUNINSTALL_FILES=$root/$DIST/uninstall-files.nsh" \
     "-DPAYLOAD_DIR=$root/$payload_dir" \
     "-DOUTPUT_FILE=$root/$DIST/$setup_name.exe" \
     "-DAPP_ICON=$root/src/Sider/Assets/app.ico" \
@@ -118,8 +141,8 @@ build_dotnet_setup() {
     zip -qry "$(pwd)/../../src/Setup/payload.zip" .
   )
   rm -rf "$output_dir"
-  "$DOTNET" publish "$SETUP_PROJECT" -c Release -r "$RID" --self-contained true \
-    -p:PublishSingleFile=true -p:DebugType=None -p:DebugSymbols=false \
+  publish_dotnet "$SETUP_PROJECT" -c Release -r "$RID" --self-contained true \
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false \
     -p:Version="$APP_VERSION" \
     -p:SetupName="$assembly_name" -o "$output_dir"
   cp "$output_dir/$assembly_name.exe" "$DIST/$setup_name.exe"
@@ -129,6 +152,8 @@ build_dotnet_setup() {
 ./prepare_windows_runtime.sh
 
 publish_app "$DIST/full-$RID"
+python3 verify_payload.py "$DIST/full-$RID" "$APP_VERSION" "$BUILD_VERSION" \
+  --uninstall "$DIST/uninstall-files.nsh"
 sign_file "$DIST/full-$RID/Folderis.exe"
 
 if [ "$INSTALLER_MODE" != "dotnet" ] && [ -x "$MAKENSIS" ]; then
@@ -168,13 +193,16 @@ if [ -z "$SIGN_PFX" ]; then
   echo "   (FOLDERIS_SIGN_REQUIRE=1 makes signing mandatory)." >&2
 fi
 
-# 最终分发物统一放仓库根 Release/<版本号>/（与 mac 共用 make_release.sh 里的
-# BUILD_VERSION，保证同一版本的两端产物落在同一目录）；dist/ 只是构建暂存。
-# 注意：这个目录名版本与本脚本自身的 BUILD_VERSION（App 设置页构建号）是两回事，
-# 用独立变量名避免覆盖。
-RELEASE_TAG=$(sed -n 's/^BUILD_VERSION="\(.*\)"/\1/p' ../01-finder-sidebar/make_release.sh)
-[ -n "$RELEASE_TAG" ] || { echo "无法从 ../01-finder-sidebar/make_release.sh 读取 BUILD_VERSION" >&2; exit 1; }
-RELEASE_DIR="../Release/$RELEASE_TAG"
+# Keep unsigned/test packages in dist. Never replace an earlier release.
+if [ -z "$SIGN_PFX" ] || [ "${FOLDERIS_TEST_BUILD:-0}" = 1 ]; then
+  echo "Local installer only: $RELEASE_INSTALLER"
+  exit 0
+fi
+RELEASE_DIR="../Release/$BUILD_VERSION"
+if [ -e "$RELEASE_DIR/Folderis-Setup.exe" ] || [ -e "$RELEASE_DIR/Folderis-Windows-x64-SHA256.txt" ]; then
+  echo "Release already exists: $RELEASE_DIR" >&2
+  exit 1
+fi
 mkdir -p "$RELEASE_DIR"
 cp "$DIST/Folderis-Setup.exe" "$RELEASE_DIR/"
 (

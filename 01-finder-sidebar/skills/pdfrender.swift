@@ -51,28 +51,37 @@ func pageIndexes(_ spec: String?, pageCount: Int) -> [Int] {
 
 let indexes = pageIndexes(args.count >= 6 ? args[5] : nil, pageCount: doc.pageCount)
 
+guard dpi.isFinite, dpi > 0 else { fail("无效 DPI") }
 for i in indexes {
-    guard let page = doc.page(at: i) else { continue }
-    let bounds = page.bounds(for: .mediaBox)
-    let size = NSSize(width: bounds.width * scale, height: bounds.height * scale)
-    let image = NSImage(size: size)
-    image.lockFocus()
-    NSColor.white.setFill()
-    NSRect(origin: .zero, size: size).fill()
-    let ctx = NSGraphicsContext.current!.cgContext
-    ctx.scaleBy(x: scale, y: scale)
-    page.draw(with: .mediaBox, to: ctx)
-    image.unlockFocus()
-
-    guard let tiff = image.tiffRepresentation,
-          let rep = NSBitmapImageRep(data: tiff) else { continue }
-    let data: Data?
-    if format == "jpg" {
-        data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
-    } else {
-        data = rep.representation(using: .png, properties: [:])
+    autoreleasepool {
+        guard let page = doc.page(at: i) else { fail("无法读取第 \(i + 1) 页") }
+        let bounds = page.bounds(for: .mediaBox)
+        // NSImage.lockFocus uses the display backing scale. A 2x display
+        // otherwise quadruples the pixel count and memory required for OCR.
+        let width = ceil(bounds.width * dpi / 72)
+        let height = ceil(bounds.height * dpi / 72)
+        guard width > 0, height > 0, width < CGFloat(Int32.max), height < CGFloat(Int32.max),
+              let ctx = CGContext(data: nil, width: Int(width), height: Int(height),
+                                  bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            fail("无法创建页面位图，请降低 DPI")
+        }
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.scaleBy(x: scale, y: scale)
+        page.draw(with: .mediaBox, to: ctx)
+        guard let image = ctx.makeImage() else { fail("无法渲染第 \(i + 1) 页") }
+        let rep = NSBitmapImageRep(cgImage: image)
+        rep.size = bounds.size
+        let type: NSBitmapImageRep.FileType = format == "jpg" ? .jpeg : .png
+        let properties: [NSBitmapImageRep.PropertyKey: Any] = format == "jpg" ? [.compressionFactor: 0.9] : [:]
+        guard let data = rep.representation(using: type, properties: properties) else {
+            fail("无法编码第 \(i + 1) 页")
+        }
+        let name = String(format: "page_%03d.%@", i + 1, format)
+        do { try data.write(to: outDir.appendingPathComponent(name), options: .atomic) }
+        catch { fail("页面写入失败：\(error.localizedDescription)") }
     }
-    let name = String(format: "page_%03d.%@", i + 1, format)
-    try? data?.write(to: outDir.appendingPathComponent(name))
 }
 print("rendered \(indexes.count) pages")

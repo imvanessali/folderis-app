@@ -18,7 +18,12 @@ request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP"]
 request.usesLanguageCorrection = true
 
 let handler = VNImageRequestHandler(cgImage: cgImage)
-try handler.perform([request])
+do {
+    try handler.perform([request])
+} catch {
+    FileHandle.standardError.write(Data("系统文字识别失败：\(error.localizedDescription)\n".utf8))
+    exit(2)
+}
 
 let lines = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
 let text = lines.joined(separator: "\n")

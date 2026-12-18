@@ -9,7 +9,7 @@ namespace Sider;
 
 /// <summary>
 /// 技能执行器：与 macOS 版共用同一个 skills.py 工具箱（纯 Python，跨平台）。
-/// 正式安装优先使用 EXE 同目录的 runtime；仅在它不完整时才回退
+/// 正式安装只使用 EXE 同目录的 runtime；未打包的开发构建才使用
 /// %LOCALAPPDATA%\Sider。测试和诊断必须读取 RuntimeRoot，不能写死兜底路径。
 /// </summary>
 public sealed class SkillRunner
@@ -34,18 +34,33 @@ public sealed class SkillRunner
     }
 
     private static string BundledRuntimeRoot => Path.Combine(AppContext.BaseDirectory, "runtime");
-    private static string ActiveRuntimeRoot => HasRuntime(BundledRuntimeRoot)
-        ? BundledRuntimeRoot
-        : SupportRoot;
+    // Resolve once, without re-hashing the entire toolbox on every path lookup.
+    private static readonly string ActiveRuntimeRoot =
+        Directory.Exists(BundledRuntimeRoot) || ProductInfo.Build != "dev"
+            ? BundledRuntimeRoot : SupportRoot;
+    public static string RuntimeError => L10n.T(
+        "本地处理组件缺失或损坏，请关闭 Folderis 后重新安装完整的 Windows x64 版。",
+        "Local processing components are missing or damaged. Quit and reinstall the full Windows x64 build.");
+    public static bool RuntimeReady => HasRuntime(ActiveRuntimeRoot);
     public static string RuntimeRoot => ActiveRuntimeRoot;
     public static string SkillsVersion => ReadSkillsVersion(ActiveRuntimeRoot);
     private static string PythonExe => Path.Combine(ActiveRuntimeRoot, "python", "python.exe");
     private static string Toolbox => Path.Combine(ActiveRuntimeRoot, "skills", "skills.py");
 
-    private static bool HasRuntime(string root)
+    internal static bool HasRuntime(string root)
+    {
+        try { return CheckRuntime(root); }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private static bool CheckRuntime(string root)
     {
         var marker = ReadSkillsVersion(root);
         return File.Exists(Path.Combine(root, "python", "python.exe")) &&
+               File.Exists(Path.Combine(root, "python", "python312.dll")) &&
+               File.Exists(Path.Combine(root, "python", "python312.zip")) &&
+               File.Exists(Path.Combine(root, "python", "python312._pth")) &&
                File.Exists(Path.Combine(root, "skills", "skills.py")) &&
                File.Exists(Path.Combine(root, "skills", "catalog.txt")) &&
                marker != "missing" &&
@@ -55,7 +70,9 @@ public sealed class SkillRunner
     private static string ReadSkillsVersion(string root)
     {
         var marker = Path.Combine(root, "SKILLS_VERSION");
-        return File.Exists(marker) ? File.ReadAllText(marker).Trim() : "missing";
+        try { return File.Exists(marker) ? File.ReadAllText(marker).Trim() : "missing"; }
+        catch (IOException) { return "unreadable"; }
+        catch (UnauthorizedAccessException) { return "unreadable"; }
     }
 
     private static string ComputeSkillsVersion(string root)
@@ -76,7 +93,9 @@ public sealed class SkillRunner
     private static string LoadCatalog()
     {
         var p = Path.Combine(ActiveRuntimeRoot, "skills", "catalog.txt");
-        return File.Exists(p) ? File.ReadAllText(p) : "";
+        try { return File.Exists(p) ? File.ReadAllText(p) : ""; }
+        catch (IOException) { return ""; }
+        catch (UnauthorizedAccessException) { return ""; }
     }
 
     /// <summary>共享产物政策的唯一来源标记（与 macOS 端 artifactPolicyMarker 对齐）：
@@ -155,19 +174,16 @@ public sealed class SkillRunner
         string skill, string[] args, string cwd, CancellationToken ct,
         Action<string>? onStage = null)
     {
-        // 首用引导：运行时缺失时不直接报错，而是指导模型征求用户同意后自装。
+        // 安装版缺失组件时直接提示修复，禁止混用开发机的残留文件。
         if (skill == "install-runtime")
         {
-            if (HasRuntime(BundledRuntimeRoot) || HasRuntime(SupportRoot))
+            if (RuntimeReady)
                 return L10n.T("技能运行时已随应用安装，无需下载。", "Skills runtime is bundled; no download is needed.");
+            if (ActiveRuntimeRoot == BundledRuntimeRoot) return RuntimeError;
             return await InstallRuntimeAsync(ct);
         }
-        if (!File.Exists(PythonExe) || !File.Exists(Toolbox))
-            return L10n.T(
-                "技能运行时未安装。请询问用户：首次使用技能需一次性下载 Python 组件（约 30MB，来自 python.org 官方）。" +
-                "用户同意后调用 run_skill，skill 填 install-runtime；拒绝则说明技能不可用（普通对话不受影响）。",
-                "Skills runtime not installed. Ask the user: first-time skill use needs a one-time ~30MB Python download " +
-                "(from python.org). On consent call run_skill with skill=install-runtime; if declined, explain skills are unavailable.");
+        if (!RuntimeReady || SharedArtifactPolicy is null)
+            return RuntimeError;
 
         var psi = new ProcessStartInfo
         {
@@ -180,6 +196,8 @@ public sealed class SkillRunner
             StandardOutputEncoding = System.Text.Encoding.UTF8,
             StandardErrorEncoding = System.Text.Encoding.UTF8
         };
+        psi.ArgumentList.Add("-I");
+        psi.ArgumentList.Add("-B");
         psi.ArgumentList.Add(Toolbox);
         psi.ArgumentList.Add(skill);
         foreach (var a in args) psi.ArgumentList.Add(a);
@@ -214,14 +232,15 @@ public sealed class SkillRunner
         }
         await proc.WaitForExitAsync(ct);
 
-        var output = stdout + (await stderr);
-        if (output.Length <= 20_000) return output;
+        var errors = await stderr;
         if (skill == "local-dispatch")
         {
-            const string marker = "__FOLDERIS_LOCAL_RESULT__";
-            var markerIndex = output.LastIndexOf(marker, StringComparison.Ordinal);
-            if (markerIndex >= 0) return output[markerIndex..];
+            // Only stdout carries the protocol. Neither a large result nor a
+            // filename containing the result marker may break its framing.
+            return proc.ExitCode == 0 ? stdout : RuntimeError;
         }
+        var output = stdout + errors;
+        if (output.Length <= 20_000) return output;
         return output[..20_000] + "\n…（输出已截断）";
     }
 

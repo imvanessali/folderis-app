@@ -1,45 +1,28 @@
-# Sider（Windows 版）
+# Folderis Windows 版
 
-FinderSidebar 的 Windows 姊妹项目：AI 面板贴靠资源管理器右缘，选中即上下文，
-复用与 macOS 版**完全相同**的 Python 技能库。
+目标为 Windows 10 / 11 x64。正式安装包包含 .NET 8 桌面运行时、嵌入式 Python 3.12 和核心 Python 依赖。普通用户无须配置 SDK、Python 或系统 PATH。首次使用与故障排查见[主说明](../README.md)。
 
-> 状态：**可编译骨架**（在 macOS 上经 `dotnet build` 交叉编译验证 0 错误），
-> 尚未在 Windows 真机运行过。核心风险点（Explorer COM 追踪、贴靠）代码已完成，
-> 待真机验证。
+## 在 Windows 上验证
 
-## 架构
+1. 从托盘退出旧实例。使用已签名的 `Folderis-Setup.exe`，以普通用户安装到默认的 `%LOCALAPPDATA%\Programs\Folderis`。请勿选已有个人文件的目录。安装后从开始菜单启动。
+2. 新用户首启时，在 DeepSeek Key 页来回切换“返回”和“继续”。可以留空 Key 完成引导。完成后托盘和面板应仍然存在。点关闭取消引导则应正常退出，再打开重新引导。
+3. 用有空格及中文名的文件夹，选一张 JPG 副本要求顺时针旋转 90 度。检查同名版本、相邻未选文件和原件。关闭后重开，再试一个批量任务和一次取消。检查 `%LOCALAPPDATA%\Sider\startup.log` 中的构建号与运行时位置。
+4. `runtime` 位于主程序 `Folderis.exe` 同目录。安装版校验脚本、目录和版本摘要。损坏时从完整安装包修复。配置、对话、日志和可选组件在 `%LOCALAPPDATA%\Sider`。可选组件需单独确认后才下载。备用 .NET 安装器更新时将旧程序目录保留为同级 `.previous-*`，日志位于 `%TEMP%\Folderis-Setup.log`。
 
-```
-MainPanel (WPF)          聊天面板：气泡流 / 输入条 / 设置
- ├─ ExplorerTracker      Shell.Application COM → 窗口、当前目录、选中项（正式接口，无轮询 hack）
- ├─ PanelDocker          Win32 SetWindowPos 贴靠跟随（骨架为 150ms 轮询，正式版换 SetWinEventHook）
- ├─ AgentClient          OpenAI 兼容 SSE 流式 + 工具循环（run_skill 单入口）
- ├─ SkillRunner          spawn python skills.py —— 与 macOS 版同一份工具箱
- └─ Settings             API Key 用 DPAPI 加密落盘（等价 macOS 钥匙串）
-```
+## 构建和测试
 
-## 在 Windows 上构建运行
+工程固定 .NET 8.0.4xx SDK。Windows 可用 `dotnet build src/Sider/Sider.csproj -c Release --no-restore` 检查已还原项目。单独编译不含完整运行时。macOS 上的交叉编译不能验证 WPF 窗口生命周期、Explorer COM、DPAPI、SmartScreen 或安装/卸载。请在 Windows 真机执行上述检查。
 
-1. 装 [.NET 8 SDK](https://dotnet.microsoft.com/download)
-2. `dotnet run --project src/Sider`
-3. 技能运行时放到 `%LOCALAPPDATA%\Sider\`：
-   - `python\`：[Windows 嵌入式 Python 3.12](https://www.python.org/downloads/windows/)（embeddable 包）+ pip 装 `pypdf openpyxl Pillow chardet python-docx`
-   - `skills\`：拷贝 macOS 仓库 `01-finder-sidebar/skills/` 下的 `skills.py` 与 `catalog.txt`
-   - `bin\`：win 版 [ffmpeg](https://www.gyan.dev/ffmpeg/builds/)、[pngquant](https://pngquant.org/)
-
-## 在 macOS 上交叉编译
-
-交叉编译会检查 Windows/WPF 代码能否通过编译，但不能在 macOS 上运行或验证界面、
-Explorer 集成和 DPAPI。发布前仍需在 Windows 真机冒烟测试。
+以下命令在项目根目录执行。使用独立的构建副本，因为脚本会重建 `dist/` 暂存产物、刷新运行时缓存。提前准备 .NET SDK、缓存的 win-x64 运行时包、NSIS、`win-explorer-sidebar/runtime-cache/win-x64/runtime` 及对应的缓存标记。不要在已有安装目录内构建。
 
 ```bash
-./win-explorer-sidebar/install_mac_cross_sdk.sh
-./win-explorer-sidebar/build_on_mac.sh
+python3 -B -m unittest discover -s win-explorer-sidebar/tests
+python3 scripts/bump_version.py --check
+cd win-explorer-sidebar
+FOLDERIS_OFFLINE=1 FOLDERIS_TEST_BUILD=1 INSTALLER_MODE=nsis ./build_release.sh
 ```
 
-安装脚本从 Microsoft 下载固定版本并校验 SHA-512，然后解包到
-`~/.dotnet-folderis`；不需要 sudo，也不会覆盖已有的 `~/.dotnet`。GitHub Actions
-的 `Windows Build` 工作流会在真实 `windows-latest` runner 上执行同样的编译门禁。
+离线模式禁用在线 NuGet 源，拒绝缓存缺失时联网准备 Python，也拒绝网络时间戳签名。可用 `DOTNET` 指定 SDK 可执行文件。备用安装器用 `INSTALLER_MODE=dotnet`。构建会校验 x64、桌面运行时、程序集版本、Python 标准库、核心包及技能内容。安装包保留在 `dist/`。未设置离线模式时，构建脚本可能下载依赖。
 
 ## 发布签名（Authenticode）
 
@@ -56,7 +39,7 @@ export FOLDERIS_SIGN_REQUIRE=1                      # 正式发布：缺证书�
 
 时间戳服务器默认 `http://timestamp.digicert.com`，可用
 `FOLDERIS_SIGN_TIMESTAMP_URL` 覆盖。未设置证书时脚本会构建成功但在结尾输出
-显著的未签名警告。
+显著的未签名警告，只保留本地暂存产物。正式签名构建按实际构建号写入仓库的 `Release/<构建号>/`，已有同名产物时停止。
 
 ## 版本公告（更新提示）
 
@@ -92,22 +75,3 @@ FOLDERIS_ANNOUNCE_URL=http://localhost:8900/announce.json Folderis.exe
 
 约 20 秒后应出现横幅;点「前往下载」开浏览器;点「稍后」后重启不再提示,
 把 version 再调大一档会重新亮起。
-
-## 移植状态表
-
-| 能力 | 状态 | 备注 |
-|---|---|---|
-| Explorer 窗口/目录/选中追踪 | ✅ 代码完成 | Shell.Application COM，待真机验证 |
-| 面板贴靠跟随 | ✅ 骨架完成 | 轮询版；正式版换 SetWinEventHook 事件驱动 |
-| 流式聊天（OpenAI/DeepSeek） | ✅ 完成 | SSE + 工具循环 |
-| 技能库（49 个） | ✅ 直接复用 | 纯 Python 部分全兼容；macOS 专属组件见下 |
-| run_skill 工具入口 | ✅ 完成 | function calling |
-| Anthropic 协议 | ⬜ 待移植 | 照 macOS 版 buildRequest 翻译 |
-| 文件工具组（read/edit/write…） | ⬜ 待移植 | macOS ChatViewModel 逐一翻译 |
-| OCR | ⬜ 需替换 | Vision → Windows.Media.Ocr |
-| 录音转文字 | ✅ | SenseVoiceSmall Q8 原生离线识别（首次按需安装约 260MB） |
-| 抠图/PDF渲染/doc2pdf | ⬜ 需替换 | Vision/PDFKit/AppKit → win 等价方案（doc2pdf 可走 Word COM/LibreOffice） |
-| 会话按目录绑定 / 历史列表 | ⬜ 待移植 | 逻辑照抄 macOS 版 |
-| 命令确认卡 / 审批模式 | ⬜ 待移植 | |
-| 打包（MSIX/Inno Setup） | ⬜ 未开始 | |
-| 版本公告（更新提示） | ✅ 完成 | announce.json 轮询 + 横幅引导网页下载；与 mac 同通道 |

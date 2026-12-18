@@ -7,17 +7,26 @@ cd "$(dirname "$0")"
 BIN_NAME="FinderSidebarPanel"
 APP_NAME="Folderis"
 BUILD_DIR=".build/release"
-APP_BUNDLE="${APP_NAME}.app"
+APP_BUNDLE="${OUTPUT_DIR:-.}/${APP_NAME}.app"
+if [ -e "$APP_BUNDLE" ]; then
+  echo "Output already exists. Set OUTPUT_DIR to a fresh directory: $APP_BUNDLE" >&2
+  exit 1
+fi
 
 swift build -c release
 
-rm -rf "$APP_BUNDLE" FinderSidebar.app
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Frameworks"
 
 cp "$BUILD_DIR/$BIN_NAME" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp branding/AppIcon.icns "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp branding/OrbLogo.png "$APP_BUNDLE/Contents/Resources/OrbLogo.png"
 cp branding/OrbLogoTransparent.png "$APP_BUNDLE/Contents/Resources/OrbLogoTransparent.png"
+cp branding/ClippyLogo.png 使用手册.md "User Guide.md" "$APP_BUNDLE/Contents/Resources/"
+if [ -n "${RUNTIME_SRC:-}" ]; then
+    ARCH="$(uname -m)" ./stage_runtime.sh "$APP_BUNDLE/Contents/Resources/runtime"
+else
+    echo "Development build without an embedded runtime. Do not distribute this app." >&2
+fi
 
 cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -62,6 +71,6 @@ if [[ -z "$DEV_IDENTITY" ]]; then
     echo "ad-hoc 签名会让辅助功能授权每次重建后静默失效，已禁止回退。" >&2
     exit 1
 fi
-codesign --force --deep --sign "$DEV_IDENTITY" "$APP_BUNDLE"
+codesign --force --deep --sign "$DEV_IDENTITY" --entitlements HostApp/HostApp.entitlements "$APP_BUNDLE"
 
 echo "Built $APP_BUNDLE"

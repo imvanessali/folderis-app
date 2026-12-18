@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
 import uuid
 import zipfile
@@ -37,15 +38,28 @@ if IS_WIN:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 if IS_WIN:
-    SUPPORT_DIR = Path(os.environ.get("FOLDERIS_SUPPORT_DIR") or
-                       (Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Sider"))
-    _FF_NAME, _FP_NAME = "bin/ffmpeg.exe", "bin/ffprobe.exe"
+    default_support = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Sider"
 else:
-    SUPPORT_DIR = Path.home() / "Library/Application Support/FinderSidebar"
-    _FF_NAME, _FP_NAME = "bin/ffmpeg", "bin/ffprobe"
-FFMPEG = os.environ.get("FS_FFMPEG", str(SUPPORT_DIR / _FF_NAME))
-FFPROBE = os.environ.get("FS_FFPROBE", str(SUPPORT_DIR / _FP_NAME))
+    default_support = Path.home() / "Library/Application Support/FinderSidebar"
+
+SUPPORT_DIR = Path(os.environ.get("FOLDERIS_SUPPORT_DIR") or default_support)
 SKILLS_DIR = Path(__file__).resolve().parent
+# Derive immutable tools from the script's own location, even when invoked by
+# a CLI. Keep downloaded components/models outside the signed app.
+RUNTIME_DIR = SKILLS_DIR.parent
+PACKAGED = (RUNTIME_DIR / "SKILLS_VERSION").is_file()
+
+
+def tool_path(name):
+    relative = "bin/" + name + (".exe" if IS_WIN else "")
+    bundled = RUNTIME_DIR / relative
+    if PACKAGED and (not IS_WIN or bundled.is_file()):
+        return bundled
+    return SUPPORT_DIR / relative
+
+
+FFMPEG = os.environ.get("FS_FFMPEG", str(tool_path("ffmpeg")))
+FFPROBE = os.environ.get("FS_FFPROBE", str(tool_path("ffprobe")))
 
 # 依赖 macOS 原生组件（Vision/Speech/PDFKit/CoreImage）的技能，Windows 上明确报不支持
 MAC_ONLY_HELPERS = {}  # 所有技能均有 Windows 实现路径
@@ -80,9 +94,11 @@ def helper(name):
     if IS_WIN:
         die(f"「{MAC_ONLY_HELPERS.get(name, name)}」技能暂不支持 Windows（依赖 macOS 系统组件，移植开发中）。"
             "请如实告知用户此限制。")
-    binary = SUPPORT_DIR / "bin" / name
-    if binary.exists():
+    binary = tool_path(name)
+    if binary.is_file() and os.access(binary, os.X_OK):
         return [str(binary)]
+    if PACKAGED:
+        die(f"内置组件 {name} 缺失或不可执行，请重新安装与本机芯片匹配的 Folderis。")
     return ["swift", str(SKILLS_DIR / f"{name}.swift")]
 
 
@@ -1143,7 +1159,7 @@ def _mac_sips_resize(path, args, output):
 def cmd_png_compress(a):
     """TinyPNG 式智能压缩：pngquant 量化（保留透明通道，肉眼近似无损）。"""
     files = expand(a.files)
-    pngquant = SUPPORT_DIR / ("bin/pngquant.exe" if IS_WIN else "bin/pngquant")
+    pngquant = tool_path("pngquant")
     total_before = total_after = 0
     for f in files:
         if f.suffix.lower() != ".png":
@@ -1829,12 +1845,12 @@ def cmd_av_subtitles(a):
 
 def _transcriber_binary() -> Path:
     """Return the packaged Speech helper; compile only in a developer checkout."""
-    binary = SUPPORT_DIR / "bin/transcribe"
+    binary = tool_path("transcribe")
     src = SKILLS_DIR / "transcribe.swift"
     plist = SKILLS_DIR / "transcribe-Info.plist"
-    if binary.exists():
+    if binary.is_file() and os.access(binary, os.X_OK):
         return binary
-    if not shutil.which("swiftc") or not shutil.which("codesign"):
+    if PACKAGED or not shutil.which("swiftc") or not shutil.which("codesign"):
         die("语音识别组件缺失，请重新安装 Folderis")
     binary.parent.mkdir(parents=True, exist_ok=True)
     print("开发环境：正在编译转写组件…")
@@ -3766,6 +3782,7 @@ def _same_path(left, right):
 
 _OUTPUT_RESERVATION_HANDLES = []
 _OUTPUT_RESERVATION_KEYS = set()
+_RESERVED_PATHS = set()
 _OUTPUT_RESERVATION_GUARD = threading.Lock()
 _BATCH_OUTPUT_PARENT = None
 _BATCH_OUTPUT_DIR = None
@@ -3826,6 +3843,7 @@ def _reserve_output(path):
             for handle in acquired:
                 handle.close()
             return False
+        _RESERVED_PATHS.add(Path(path).absolute())
         _OUTPUT_RESERVATION_KEYS.update(keys)
         _OUTPUT_RESERVATION_HANDLES.extend(acquired)
         return True
@@ -4529,33 +4547,45 @@ def _strict_local_plan(request, files):
     return None
 
 
+def _created_outputs():
+    """Only inspect this task's reservations, including newly created Output trees."""
+    files = set()
+    for path in _RESERVED_PATHS:
+        if path.is_symlink():
+            continue
+        if path.is_file():
+            files.add(str(path))
+        elif path.is_dir():
+            files.update(str(p) for p in path.rglob("*") if not p.is_symlink() and p.is_file())
+    return sorted(files)
+
+
 def cmd_local_dispatch(a):
+    started = time.perf_counter()
     marker = "__FOLDERIS_LOCAL_RESULT__"
     plan = _strict_local_plan(a.request, a.files)
     if not plan:
         print(marker + json.dumps({"matched": False}, ensure_ascii=False))
         return
 
-    # 匹配即上报 stage（宿主流式读取后切换活动标签），必须抢在目录扫描与
-    # 技能执行之前——大文件夹/大文件任务会在下面耗几分钟。
+    matched_at = time.perf_counter()
     print("__FOLDERIS_LOCAL_STAGE__" + plan["stage"], flush=True)
     # Windows 取消是硬杀进程树，本任务的 clean_partials 没机会执行；这里
     # 兜底清掉上次强杀遗留的陈旧在途产物（>1 天，绝不会碰并发任务的）。
     cutoff = datetime.now().timestamp() - 86400
     for stale in Path(tempfile.gettempdir()).glob("folderis-*"):
         try:
-            if stale.is_file() and stale.stat().st_mtime < cutoff:
+            if re.fullmatch(r"folderis-[0-9a-f]{32}-.+", stale.name) and stale.is_file() and stale.stat().st_mtime < cutoff:
                 stale.unlink()
         except OSError:
             pass
-    roots = {Path(p).resolve().parent for p in a.files} or {Path.cwd().resolve()}
-    before = {str(p.resolve()) for root in roots for p in root.rglob("*") if p.is_file()}
-    started = datetime.now()
-    command = [sys.executable, str(Path(__file__).resolve()), plan["skill"], *plan["args"]]
+    flags = ["-I", "-B"] if PACKAGED else []
+    command = [sys.executable, *flags, str(Path(__file__).resolve()), plan["skill"], *plan["args"]]
     task_id = uuid.uuid4().hex
     child_env = os.environ.copy()
     child_env["FOLDERIS_TASK_ID"] = task_id
     popen_options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WIN else {"start_new_session": True}
+    launched_at = time.perf_counter()
     child = subprocess.Popen(command, cwd=os.getcwd(), stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, encoding="utf-8",
                              errors="replace", env=child_env,
@@ -4597,19 +4627,34 @@ def cmd_local_dispatch(a):
         signal.signal(signal.SIGTERM, previous_term)
         signal.signal(signal.SIGINT, previous_int)
         clean_partials()
-    after = {str(p.resolve()) for root in roots for p in root.rglob("*") if p.is_file()}
-    created = sorted(after - before)
+    finished_at = time.perf_counter()
+    # The child reports its own outputs after a successful run. Never infer
+    # them from unrelated filesystem changes in the user's folder.
+    created = []
+    if child.returncode == 0:
+        prefix, separator, manifest = stdout.rpartition("__FOLDERIS_OUTPUTS_" + task_id + "__")
+        if separator:
+            created = json.loads(manifest)
+            stdout = prefix
     details = (stdout + stderr).strip()
+    informational = plan["skill"] in {"csv-preview", "hash-files"} and bool(details)
+    completed_at = time.perf_counter()
     payload = {
         "matched": True,
-        "success": child.returncode == 0 and bool(created),
+        "success": child.returncode == 0 and (bool(created) or informational),
         "skill": plan["skill"],
         "stage": plan["stage"],
         "outputs": created,
         "details": details[-2000:],
-        "elapsed": round((datetime.now() - started).total_seconds(), 2),
+        "elapsed": round(completed_at - started, 2),
+        "timing_ms": {
+            "match": round((matched_at - started) * 1000, 2),
+            "prepare": round((launched_at - matched_at) * 1000, 2),
+            "child": round((finished_at - launched_at) * 1000, 2),
+            "result": round((completed_at - finished_at) * 1000, 2),
+        },
     }
-    if child.returncode == 0 and not created:
+    if child.returncode == 0 and not created and not informational:
         payload["details"] = "技能没有生成新的结果文件。" + (("\n" + details) if details else "")
     print(marker + json.dumps(payload, ensure_ascii=False))
 
@@ -4644,3 +4689,6 @@ if __name__ == "__main__":
     enforce_output_policy(args)
     configure_batch_output_policy(args)
     args.fn(args)
+    task_id = os.environ.get("FOLDERIS_TASK_ID", "")
+    if args.skill != "local-dispatch" and re.fullmatch("[0-9a-f]{32}", task_id):
+        print("__FOLDERIS_OUTPUTS_" + task_id + "__" + json.dumps(_created_outputs()))

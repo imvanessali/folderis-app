@@ -164,8 +164,8 @@ struct OnboardingView: View {
                                       "Reuse your Cursor subscription at no additional cost"))
                 brainOption(.builtinAPI,
                             detected: true,
-                            detail: L("在下一步配置 Deepseek API key",
-                                      "Configure the DeepSeek API key in the next step"))
+                            detail: L("可先用内置技能，稍后再配置 Key",
+                                      "Start with local skills and add a key later"))
             }
         }
         .onAppear { settings.refreshCLIDetection() }
@@ -231,8 +231,8 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 16) {
             pageHeader(icon: "key.fill",
                        title: L("配置 DeepSeek", "Set up DeepSeek"),
-                       subtitle: L("一分钟搞定：注册 DeepSeek 开放平台，创建一个 API Key 粘贴到下面。",
-                                   "Takes a minute: sign up at the DeepSeek platform, create an API key, and paste it below."))
+                       subtitle: L("只用内置技能可留空，使用 AI 时再到设置中填写。",
+                                   "Leave blank for local skills. Add a key in Settings when you need AI."))
 
             VStack(alignment: .leading, spacing: 0) {
                 keyStepRow("1.") {
@@ -411,7 +411,6 @@ struct OnboardingView: View {
     private var nextDisabled: Bool {
         switch step {
         case .brain: return brainChoice == nil
-        case .deepSeekKey: return deepSeekKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .permissions:
             return !Onboarding.permissionsReady(
                 accessibilityGranted: axGranted,
@@ -429,7 +428,8 @@ struct OnboardingView: View {
             applyBrainChoice()
             step = brainChoice == .builtinAPI ? .deepSeekKey : .permissions
         case .deepSeekKey:
-            settings.apiKey = deepSeekKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = deepSeekKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty { settings.apiKey = key }
             step = .permissions
         case .permissions:
             step = .done

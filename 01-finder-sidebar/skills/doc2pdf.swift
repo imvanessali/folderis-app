@@ -33,10 +33,10 @@ guard let attributed = try? NSAttributedString(
 }
 
 // A4 with 1-inch margins.
-let pageRect = CGRect(x: 0, y: 0, width: 595, height: 842)
+var pageRect = CGRect(x: 0, y: 0, width: 595, height: 842)
 let contentRect = pageRect.insetBy(dx: 72, dy: 72)
 
-guard let context = CGContext(outputURL as CFURL, mediaBox: [pageRect].withUnsafeBufferPointer({ UnsafePointer($0.baseAddress!) }), nil) else {
+guard let context = CGContext(outputURL as CFURL, mediaBox: &pageRect, nil) else {
     FileHandle.standardError.write(Data("无法创建 PDF 上下文\n".utf8))
     exit(1)
 }

@@ -364,11 +364,6 @@ final class ChatViewModel: ObservableObject {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSending else { return }
         let usesCLI = settings.backend != .builtinAPI
-        guard usesCLI || !settings.apiKey.isEmpty else {
-            errorMessage = L("请先在设置里填写 API Key", "Set your API key in Settings first")
-            return
-        }
-
         let taskID = nextTaskID()
         let referencedTask = referencedTaskContext(in: text)
         let files = Self.normalizeSelection(attachedFiles)
@@ -420,23 +415,13 @@ final class ChatViewModel: ObservableObject {
                 detachedRun = nil
             }
 
-            // File reading and image re-encoding can be slow (large photos),
-            // so it runs off the main actor to keep the panel responsive.
-            let prepared = await Task.detached(priority: .userInitiated) {
-                Self.prepareAttachments(files, allowImages: allowImages && !usesCLI,
-                                        cliReadsFiles: usesCLI)
-            }.value
-
-            // 文件上下文只送给模型，不在气泡里复读（用户自己选的文件）。
-            let fileContext: String? = prepared.descriptions.isEmpty
-                ? nil
-                : Self.attachmentScopeHeader + prepared.descriptions.joined(separator: "\n\n")
-            let combinedContext = [fileContext, referencedTask].compactMap { $0 }.joined(separator: "\n\n")
-
-            let userMessage = ChatMessage(
-                role: .user, taskID: taskID, text: text,
-                promptContext: combinedContext.isEmpty ? nil : combinedContext,
-                images: prepared.images)
+            // Local skills need only the selected paths. Do not read or base64-
+            // encode attachments until the local dispatcher declines the task.
+            let paths = files.isEmpty ? nil :
+                Self.attachmentScopeHeader + files.map { "文件 `\($0.path)`" }.joined(separator: "\n")
+            let context = [paths, referencedTask].compactMap { $0 }.joined(separator: "\n\n")
+            var userMessage = ChatMessage(role: .user, taskID: taskID, text: text,
+                                          promptContext: context.isEmpty ? nil : context)
             taskMessages.append(userMessage)
             saveTaskHistory()
 
@@ -485,6 +470,24 @@ final class ChatViewModel: ObservableObject {
                 // Cancelling the local dispatcher can leave no result marker.
                 // Do not mistake that for "not matched" and launch an AI CLI.
                 guard !Task.isCancelled else { return }
+            }
+
+            guard usesCLI || !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                reportTaskError(L("此请求需要 AI。请在设置中填写 API Key 或选择已登录的 CLI。",
+                                  "This request needs AI. Set an API key or choose a signed-in CLI in Settings."))
+                return
+            }
+            let prepared = await Task.detached(priority: .userInitiated) {
+                Self.prepareAttachments(files, allowImages: allowImages && !usesCLI, cliReadsFiles: usesCLI)
+            }.value
+            guard !Task.isCancelled else { return }
+            let fileContext = prepared.descriptions.isEmpty ? nil :
+                Self.attachmentScopeHeader + prepared.descriptions.joined(separator: "\n\n")
+            let combinedContext = [fileContext, referencedTask].compactMap { $0 }.joined(separator: "\n\n")
+            userMessage.promptContext = combinedContext.isEmpty ? nil : combinedContext
+            userMessage.images = prepared.images
+            if let index = taskMessages.lastIndex(where: { $0.id == userMessage.id }) {
+                taskMessages[index] = userMessage
             }
 
             if usesCLI {
@@ -536,7 +539,7 @@ final class ChatViewModel: ObservableObject {
         }
     }
 
-    private struct LocalDispatchResult: Decodable {
+    struct LocalDispatchResult: Decodable {
         let matched: Bool
         let success: Bool?
         let skill: String?
@@ -577,12 +580,25 @@ final class ChatViewModel: ObservableObject {
         guard let cwd else { return nil }
         let args = ["--request", request, "--files"] + files.map(\.path)
         let output = await runSkill(skill: "local-dispatch", args: args, cwd: cwd, onStage: onStage)
+        guard !Task.isCancelled else { return nil }
+        return decodeDispatch(output)
+    }
+
+    // Only an explicit matched=false permits AI fallback. A broken runtime,
+    // truncated reply or failed launch must never silently send selected files.
+    nonisolated static func decodeDispatch(_ output: String) -> LocalDispatchResult {
         let marker = "__FOLDERIS_LOCAL_RESULT__"
-        guard let range = output.range(of: marker, options: .backwards),
-              let data = String(output[range.upperBound...])
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(LocalDispatchResult.self, from: data)
+        for line in output.split(whereSeparator: \.isNewline).reversed() where line.hasPrefix(marker) {
+            if let result = try? JSONDecoder().decode(
+                LocalDispatchResult.self, from: Data(line.dropFirst(marker.count).utf8)
+            ) { return result }
+            break
+        }
+        return LocalDispatchResult(matched: true, success: false, skill: nil, stage: nil,
+            outputs: nil, details: L(
+                "本地组件没有返回有效结果，已停止。请检查安装包是否完整、是否匹配本机芯片。",
+                "Local processing stopped without a valid result. Check the installation and CPU architecture."),
+            elapsed: nil)
     }
 
     /// DeepSeek is currently text-only. Block requests whose success depends
@@ -895,7 +911,7 @@ final class ChatViewModel: ObservableObject {
             env.removeValue(forKey: key)
         }
         // 技能简报中承诺的专用工具目录（ffmpeg/pngquant 等）对 CLI 可见。
-        let skillsBin = Self.supportRoot.appendingPathComponent("bin").path
+        let skillsBin = Self.runtimeRoot.appendingPathComponent("bin").path
         if FileManager.default.fileExists(atPath: skillsBin) {
             var parts = (env["PATH"] ?? "").split(separator: ":", omittingEmptySubsequences: true).map(String.init)
             if !parts.contains(skillsBin) { parts.append(skillsBin) }
@@ -2316,9 +2332,22 @@ final class ChatViewModel: ObservableObject {
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("FinderSidebar", isDirectory: true)
 
+    nonisolated static func resolveRuntime(resources: URL?, support: URL, required: Bool) -> URL {
+        if let root = resources?.appendingPathComponent("runtime", isDirectory: true),
+           required || FileManager.default.fileExists(atPath: root.path) {
+            return root
+        }
+        // SwiftPM/development builds may have only the legacy local runtime.
+        return support
+    }
+
+    nonisolated static let runtimeRoot = resolveRuntime(
+        resources: Bundle.main.resourceURL, support: supportRoot,
+        required: Bundle.main.object(forInfoDictionaryKey: "FolderisRequiresRuntime") as? Bool == true)
+
     /// Compact skill catalog injected into the system prompt (loaded once).
     nonisolated static let skillsCatalog: String = {
-        let url = supportRoot.appendingPathComponent("skills/catalog.txt")
+        let url = runtimeRoot.appendingPathComponent("skills/catalog.txt")
         return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
     }()
 
@@ -2341,7 +2370,8 @@ final class ChatViewModel: ObservableObject {
 
     /// 打包分发的独立 Python 优先；开发机的 venv 作为后备。
     nonisolated static var skillsPython: URL {
-        let bundled = supportRoot.appendingPathComponent("python/bin/python3")
+        let bundled = runtimeRoot.appendingPathComponent("python/bin/python3")
+        if runtimeRoot != supportRoot { return bundled }
         let venv = supportRoot.appendingPathComponent("venv/bin/python3")
         return FileManager.default.fileExists(atPath: bundled.path) ? bundled : venv
     }
@@ -2352,10 +2382,10 @@ final class ChatViewModel: ObservableObject {
     nonisolated static let cliSkillsBrief: String = {
         guard !skillsCatalog.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
         let python = skillsPython.path
-        let toolbox = supportRoot.appendingPathComponent("skills/skills.py").path
+        let toolbox = runtimeRoot.appendingPathComponent("skills/skills.py").path
         guard FileManager.default.fileExists(atPath: python),
               FileManager.default.fileExists(atPath: toolbox) else { return "" }
-        let bin = supportRoot.appendingPathComponent("bin").path
+        let bin = runtimeRoot.appendingPathComponent("bin").path
         // PATH 承诺行与实际注入（runCLIBackendTurn）同一存在性条件，不做空头承诺。
         let binLine = FileManager.default.fileExists(atPath: bin)
             ? "专用工具目录（ffmpeg/ffprobe/pngquant/pdfrender）已加入 PATH：\(bin)\n"
@@ -2363,7 +2393,7 @@ final class ChatViewModel: ObservableObject {
         return """
         Folderis 内置技能工具箱：涉及下列技能覆盖的文件处理时必须优先调用，禁止另写脚本重复实现，也禁止未经用户明确同意安装任何系统软件（brew/pip/npm 等同样受限；可选组件一律先征求用户同意，经 install-component 安装）。
         调用方式（Bash 中执行，cwd 即任务文件夹）：
-        "\(python)" "\(toolbox)" <技能名> <参数…>
+        "\(python)" -I -B "\(toolbox)" <技能名> <参数…>
         \(binLine)\(skillsCatalog)
         """
     }()
@@ -2376,8 +2406,9 @@ final class ChatViewModel: ObservableObject {
         onStage: (@Sendable (String) -> Void)? = nil
     ) async -> String {
         let python = skillsPython
-        let toolbox = supportRoot.appendingPathComponent("skills/skills.py")
-        guard FileManager.default.fileExists(atPath: python.path),
+        let toolbox = runtimeRoot.appendingPathComponent("skills/skills.py")
+        guard sharedArtifactPolicy != nil,
+              FileManager.default.isExecutableFile(atPath: python.path),
               FileManager.default.fileExists(atPath: toolbox.path) else {
             return "错误：技能运行时未安装（缺少 Python 运行时或 skills.py）"
         }
@@ -2387,12 +2418,15 @@ final class ChatViewModel: ObservableObject {
                 DispatchQueue.global(qos: .userInitiated).async {
                 let process = Process()
                 process.executableURL = python
-                process.arguments = [toolbox.path, skill] + args
+                process.arguments = ["-I", "-B", toolbox.path, skill] + args
+                var env = ProcessInfo.processInfo.environment
+                env["FOLDERIS_SUPPORT_DIR"] = supportRoot.path
+                process.environment = env
                 process.currentDirectoryURL = cwd
 
                 let pipe = Pipe()
                 process.standardOutput = pipe
-                process.standardError = pipe
+                process.standardError = skill == "local-dispatch" ? FileHandle.nullDevice : pipe
 
                 guard handle.install(process) else {
                     continuation.resume(returning: "（已停止）")
@@ -2438,7 +2472,12 @@ final class ChatViewModel: ObservableObject {
                 process.waitUntilExit()
                 killer.cancel()
 
-                if data.count > 30_000 {
+                if skill == "local-dispatch", process.terminationStatus != 0 {
+                    NSLog("Folderis local dispatcher failed (status %d)", process.terminationStatus)
+                    continuation.resume(returning: "")
+                    return
+                }
+                if skill != "local-dispatch", data.count > 30_000 {
                     data = data.prefix(30_000) + Data("\n…（输出已截断）".utf8)
                 }
                 let text = String(data: data, encoding: .utf8) ?? ""

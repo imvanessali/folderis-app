@@ -17,6 +17,17 @@ case "$ARCH" in
   *) echo "未知架构 $ARCH"; exit 1 ;;
 esac
 
+BUILD_VERSION=$(sed -n 's/^BUILD_VERSION="\(.*\)"/\1/p' make_release.sh)
+[ -n "$BUILD_VERSION" ] || { echo "无法从 make_release.sh 读取 BUILD_VERSION"; exit 1; }
+RELEASE_DIR="../Release/$BUILD_VERSION"
+if [ "$SKIP_NOTARIZE" != 1 ] && {
+  [ -e "$RELEASE_DIR/Folderis-$DMG_SUFFIX.dmg" ] ||
+  [ -e "$RELEASE_DIR/Folderis-macOS-$DMG_SUFFIX-SHA256.txt" ]
+}; then
+  echo "Release already exists: $RELEASE_DIR ($DMG_SUFFIX)" >&2
+  exit 1
+fi
+
 echo "============================================================"
 echo "开始构建 Folderis（ARCH=${ARCH}）"
 echo "============================================================"
@@ -36,11 +47,6 @@ if [ "$SKIP_NOTARIZE" = "1" ]; then
   exit 0
 fi
 
-# 最终分发物统一放仓库根 Release/<版本号>/；dist/ 只是构建暂存
-# （dist/Folderis.app 兼任下一次打包的 RUNTIME_SRC 来源，保留）。
-BUILD_VERSION=$(sed -n 's/^BUILD_VERSION="\(.*\)"/\1/p' make_release.sh)
-[ -n "$BUILD_VERSION" ] || { echo "无法从 make_release.sh 读取 BUILD_VERSION"; exit 1; }
-RELEASE_DIR="../Release/$BUILD_VERSION"
 mkdir -p "$RELEASE_DIR"
 cp "$FULL_DMG" "$RELEASE_DIR/"
 

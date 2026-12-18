@@ -1577,7 +1577,11 @@ public partial class MainPanel : Window
                         turn.Stage = stage;
                         UpdateStatus();
                     }));
-                if (ParseLocalDispatch(dispatchOutput) is { } local && (bool?)local["matched"] == true)
+                _cts.Token.ThrowIfCancellationRequested();
+                var local = ParseLocalDispatch(dispatchOutput);
+                if (local?["matched"] is null)
+                    throw new InvalidOperationException(SkillRunner.RuntimeError);
+                if ((bool?)local["matched"] == true)
                 {
                     turn.Stage = (string?)local["stage"] ?? L10n.T("本地处理…", "Processing locally…");
                     UpdateStatus();
@@ -1685,6 +1689,10 @@ public partial class MainPanel : Window
                 throw new InvalidOperationException(L10n.T(
                     "技能运行时损坏或缺失（无法加载「全局产物规则」），文件处理已停用。请重新安装应用或修复技能组件。",
                     "The skills runtime is missing or corrupted (global artifact policy unavailable), so file processing is disabled. Reinstall the app or repair the skills component."));
+            if (string.IsNullOrWhiteSpace(_settings.ApiKey))
+                throw new InvalidOperationException(L10n.T(
+                    "此请求需要 AI。请在设置中填写 API Key 或选择已登录的 CLI。",
+                    "This request needs AI. Set an API key or choose a signed-in CLI in Settings."));
             await _agent.CompactIfNeededAsync(conv.History, _cts.Token);
             await _agent.RunAsync(
                 conv.History, systemPrompt,
@@ -1759,14 +1767,11 @@ public partial class MainPanel : Window
     private static JsonObject? ParseLocalDispatch(string output)
     {
         const string marker = "__FOLDERIS_LOCAL_RESULT__";
-        var index = output.LastIndexOf(marker, StringComparison.Ordinal);
-        if (index < 0) return null;
+        var line = output.Split('\n').LastOrDefault(row => row.StartsWith(marker, StringComparison.Ordinal));
+        if (line == null) return null;
         try
         {
-            var payload = output[(index + marker.Length)..];
-            var lineEnd = payload.IndexOfAny(['\r', '\n']);
-            if (lineEnd >= 0) payload = payload[..lineEnd];
-            return JsonNode.Parse(payload.Trim()) as JsonObject;
+            return JsonNode.Parse(line[marker.Length..].Trim()) as JsonObject;
         }
         catch { return null; }
     }
